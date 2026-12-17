@@ -63,6 +63,7 @@ from maxtext.common.common_types import (
     Q_LENGTH,
 )
 from maxtext.inference.kvcache import KVQuant, KVTensor
+from maxtext.kernels.attention import image_span_attention
 from maxtext.kernels.attention import jax_flash_attention
 from maxtext.kernels.attention import tokamax_ring_attention
 from maxtext.kernels.attention import ulysses_attention
@@ -1015,6 +1016,7 @@ class AttentionOp(nnx.Module):
       pad_kv_total: int = 0,
       decoder_segment_ids_kv: Optional[Array] = None,
       attention_type: AttentionType | None = None,
+      image_span_ids: Optional[Array] = None,
   ) -> Array | None:
     """Generates a combined attention mask for Transformer models.
 
@@ -1367,6 +1369,11 @@ class AttentionOp(nnx.Module):
       image_mask = _make_bidirectional_block_mask(bidirectional_mask)
       output_mask = output_mask | image_mask[:, None, None, ...]
 
+    if image_span_ids is not None:
+      # OLMo 3.5 image spans: a span lies inside one document, so no segment term is needed here.
+      span_mask = image_span_attention.dense_image_span_mask(image_span_ids)
+      output_mask = output_mask | span_mask[:, None, None, ...]
+
     return jnp.where(output_mask, 0.0, DEFAULT_MASK_VALUE) if output_mask is not None else None
 
   def calculate_moba_gate_logic(self, q_item, k_item, q_pos_item):
@@ -1583,6 +1590,17 @@ class AttentionOp(nnx.Module):
         record_max_logits=record_max_logits,
     )
 
+  def _validate_image_span_attention(self, query, key, model_mode, previous_chunk, bidirectional_mask) -> None:
+    """Bidirectional image-span attention (OLMo 3.5) is built for training-style self-attention only."""
+    if model_mode == MODEL_MODE_AUTOREGRESSIVE or previous_chunk is not None:
+      raise NotImplementedError("Bidirectional image-span attention does not support decoding or chunked prefill.")
+    if query.shape[1] != key.shape[1]:
+      raise NotImplementedError("Bidirectional image-span attention needs equal query and key lengths.")
+    if bidirectional_mask is not None:
+      raise ValueError("Pass either bidirectional_mask or image_span_ids, not both.")
+    if self.attention_type not in (AttentionType.GLOBAL, AttentionType.MLA):
+      raise NotImplementedError(f"Bidirectional image-span attention needs causal attention, got {self.attention_type}.")
+
   def apply_attention(
       self,
       query: Array,
@@ -1602,6 +1620,7 @@ class AttentionOp(nnx.Module):
       decoder_segment_ids_kv: Optional[Array] = None,
       pad_kv_total: int = 0,
       compress_ratio: int = 0,
+      image_span_ids: Optional[Array] = None,
       *,
       qk_product_einsum: Callable[..., Array],
       wv_product_einsum: Callable[..., Array],
@@ -1637,6 +1656,9 @@ class AttentionOp(nnx.Module):
         raise ValueError("USP context parallelism (context_parallel_strategy='usp') is only supported on TPU.")
       if self.attention_kernel != "flash":
         raise ValueError("TPU USP attention requires attention_kernel='flash'.")
+
+    if image_span_ids is not None:
+      self._validate_image_span_attention(query, key, model_mode, previous_chunk, bidirectional_mask)
 
     if use_ragged_attention and model_mode == MODEL_MODE_AUTOREGRESSIVE:
       if lengths is None:
@@ -1680,6 +1702,7 @@ class AttentionOp(nnx.Module):
           decoder_segment_ids_kv=decoder_segment_ids_kv,
           qk_product_einsum=qk_product_einsum,
           wv_product_einsum=wv_product_einsum,
+          **({} if image_span_ids is None else {"image_span_ids": image_span_ids}),
       )
     elif self.attention_kernel in ("flash", "autoselected"):
       if target_hardware == "tpu":
@@ -1710,12 +1733,15 @@ class AttentionOp(nnx.Module):
             decoder_segment_ids_kv=decoder_segment_ids_kv,
             pad_kv_total=pad_kv_total,
             compress_ratio=compress_ratio,
+            **({} if image_span_ids is None else {"image_span_ids": image_span_ids}),
         )
         if max_logits is not None:
           self.max_logits = nnx.Intermediate(max_logits)
         return out, None, None
 
       else:
+        if image_span_ids is not None:
+          raise NotImplementedError("Bidirectional image-span attention with attention='flash' is TPU (Splash) only.")
         if self.attention_type == AttentionType.BLOCK_DIFFUSION:
           raise ValueError(
               "Block-diffusion flash attention is supported only by TPU Splash; "
@@ -1743,6 +1769,10 @@ class AttentionOp(nnx.Module):
           gpu_flash_attn = tokamax_pallas_triton.PallasTritonFlashAttention()
           out = gpu_flash_attn(query, key, value, logits_scale=1.0, mask=mask)
           return out, None, None
+    elif image_span_ids is not None:
+      raise NotImplementedError(
+          f"Bidirectional image-span attention supports attention='flash' (TPU) and 'dot_product', not {self.attention_kernel!r}."
+      )
     elif self.attention_kernel == "cudnn_flash_te":
       validate_gpu_flash_attention(sinks, record_max_logits, attention_kernel=self.attention_kernel)
       if isinstance(key, KVTensor):
@@ -1888,8 +1918,14 @@ class AttentionOp(nnx.Module):
       decoder_segment_ids_kv: Array | None = None,
       pad_kv_total: int = 0,
       compress_ratio: int = 0,
+      image_span_ids: Array | None = None,
   ) -> tuple[Array, Array]:
-    """TPU Flash Attention."""
+    """TPU Flash Attention.
+
+    With ``image_span_ids`` (``[batch, length]``, ``0`` for text), image tokens also attend to the later
+    tokens of their own span (two Splash passes merged by log-sum-exp; see
+    :mod:`maxtext.kernels.attention.image_span_attention`).
+    """
 
     use_tokamax_ring = tokamax_ring_attention.is_context_parallel_ring_requested(self.config)
     use_ulysses = ulysses_attention.is_context_parallel_ulysses_requested(self.config)
@@ -2111,6 +2147,25 @@ class AttentionOp(nnx.Module):
         raise ValueError(
             "attention_local_load_balance requires the query segment ids to be sharded like the query sequence."
         )
+
+    use_image_spans = image_span_ids is not None
+    if use_image_spans:
+      unsupported = {
+          "use_tokamax_splash": self.config.use_tokamax_splash,
+          "use_jax_splash": self.config.use_jax_splash,
+          "ring/Ulysses/USP context parallelism": use_tokamax_ring or use_ulysses or use_usp,
+          "load-balanced context parallelism": load_balanced_context_parallel or use_attention_local_lb,
+          "attention sinks": sinks is not None,
+          "an indexer mask": indexer_mask is not None,
+          "record_max_logits": record_max_logits,
+          "ragged attention": use_ragged_attention,
+          f"attention_type={self.attention_type}": self.attention_type != AttentionType.GLOBAL,
+          "a separate KV segment-id array": decoder_segment_ids_kv is not None,
+          "no decoder_segment_ids (or sa_ignore_segment_ids)": decoder_segment_ids is None,
+      }
+      bad = [name for name, on in unsupported.items() if on]
+      if bad:
+        raise NotImplementedError("Bidirectional image-span attention is not supported with " + ", ".join(bad) + ".")
 
     devices_in_data_fsdp = self.mesh.shape.get("data", 1) * self.mesh.shape.get("fsdp", 1)
     assert (query.shape[0] / devices_in_data_fsdp).is_integer(), (
@@ -2388,9 +2443,34 @@ class AttentionOp(nnx.Module):
       head_physical_axes = self._logical_to_mesh_axes((HEAD,))[0]
       head_physical_axes = (head_physical_axes,) if isinstance(head_physical_axes, str) else (head_physical_axes or ())
       shard_head_size = math.prod(self.mesh.shape.get(ax, 1) for ax in head_physical_axes)
-      splash_kernel = wrap_jax_splash_kernel(multi_head_mask, shard_head_size)
+      if use_image_spans:
+        # Pass A (this causal mask) and pass B (the span band) as MaxText Splash kernels, whose forward returns
+        # the log-sum-exp and whose backward takes given residuals; see image_span_attention.
+        band_len = min(self.config.olmo_image_span_max_len, mask_shape[1])
+        band_mask = splash_attention_mask.MultiHeadMask(
+            masks=(image_span_attention.span_band_mask(mask_shape, band_len),) * query.shape[1]
+        )
+
+        @partial(jax.jit, static_argnames=["causal_mask", "band_mask", "shard_head_size"])
+        def wrap_span_splash_kernels(causal_mask, band_mask, shard_head_size=1):
+          return image_span_attention.make_span_kernels(
+              causal_mask,
+              band_mask,
+              block_sizes=image_span_attention.block_sizes_from(sa_config),
+              head_shards=shard_head_size,
+              q_seq_shards=cp_size,
+              attn_logits_soft_cap=attn_logits_soft_cap,
+              residual_checkpoint_name="context",
+          )
+
+        splash_kernel = wrap_span_splash_kernels(multi_head_mask, band_mask, shard_head_size)
+      else:
+        splash_kernel = wrap_jax_splash_kernel(multi_head_mask, shard_head_size)
       named_sharding = jax.sharding.NamedSharding(self.mesh, axis_names_splash_kernel)
-      segment_axis_names_splash_kernel = splash_kernel.manual_sharding_spec(named_sharding)
+      if use_image_spans:
+        segment_axis_names_splash_kernel = tuple(kern.manual_sharding_spec(named_sharding) for kern in splash_kernel)
+      else:
+        segment_axis_names_splash_kernel = splash_kernel.manual_sharding_spec(named_sharding)
       splash_kernel = jax.tree.map(
           lambda arr, spec: None if arr is None else self._maybe_shard_with_pspec(arr, spec),
           splash_kernel,
@@ -2436,6 +2516,8 @@ class AttentionOp(nnx.Module):
             None,  # no sharding for load_balanced_context_parallel
             sink_axis_names,  # sharding align with query heads
             indexer_mask_axis_names,
+            segment_axis_names_q,  # image span ids of the queries
+            segment_axis_names_kv,  # image span ids of the keys
         ),
         out_specs=out_specs,
         check_vma=False,
@@ -2464,6 +2546,8 @@ class AttentionOp(nnx.Module):
         load_balanced_context_parallel,
         sinks,
         indexer_mask,
+        image_span_ids_q=None,
+        image_span_ids_kv=None,
     ):
       if use_tokamax_ring:
         attention_output = tokamax_ring_attention.call_ring_attention(
@@ -2521,6 +2605,8 @@ class AttentionOp(nnx.Module):
         value = jax.lax.all_gather(value, cp_gather_axes, axis=2, tiled=True)
         if decoder_segment_ids_kv is not None:
           decoder_segment_ids_kv = jax.lax.all_gather(decoder_segment_ids_kv, cp_gather_axes, axis=1, tiled=True)
+        if image_span_ids_kv is not None:
+          image_span_ids_kv = jax.lax.all_gather(image_span_ids_kv, cp_gather_axes, axis=1, tiled=True)
 
       # The load-balanced all-gather path restores K/V to contiguous order
       # before calling Splash attention.
@@ -2702,6 +2788,19 @@ class AttentionOp(nnx.Module):
           # The native JAX splash attention implementation does not currently expose the softmax statistics
           # (e.g., max_logits) required for QK-Clip. Use tokamax splash attention if max logit recording is needed.
           raise NotImplementedError("record_max_logits not supported for jax_splash")
+      elif image_span_ids_q is not None:
+        span_kernel_a, span_kernel_b = splash_kernel
+        attention_output = image_span_attention.span_splash_attention(
+            span_kernel_a,
+            span_kernel_b,
+            query,
+            key,
+            value,
+            decoder_segment_ids_q,
+            decoder_segment_ids_kv,
+            image_span_ids_q,
+            image_span_ids_kv,
+        )
       else:
         attention_output = jax.vmap(splash_kernel, in_axes=(0, 0, 0, 0, None))(
             query, key, value, decoder_segment_ids_tuple, sinks
@@ -2718,6 +2817,12 @@ class AttentionOp(nnx.Module):
     decoder_segment_ids_kv = self._maybe_shard_with_pspec(decoder_segment_ids_kv_in, segment_axis_names_kv)
     sinks = self._maybe_shard_with_pspec(sinks, sink_axis_names)
     indexer_mask = self._maybe_shard_with_pspec(indexer_mask, indexer_mask_axis_names)
+    image_span_ids_q = image_span_ids_kv = None
+    if use_image_spans:
+      # Span ids travel like the segment ids: sharded with the query sequence, and whole for the keys.
+      image_span_ids = image_span_ids.astype(jnp.int32)
+      image_span_ids_q = self._maybe_shard_with_pspec(image_span_ids, segment_axis_names_q)
+      image_span_ids_kv = self._maybe_shard_with_pspec(image_span_ids, segment_axis_names_kv)
 
     ret = wrap_flash_attention(
         query,
@@ -2731,6 +2836,8 @@ class AttentionOp(nnx.Module):
         load_balanced_context_parallel,
         sinks,
         indexer_mask,
+        image_span_ids_q,
+        image_span_ids_kv,
     )
 
     x, max_logits = ret
@@ -3082,6 +3189,7 @@ class AttentionOp(nnx.Module):
       compressed_mask: Optional[Array] = None,
       record_max_logits: bool = False,
       decoder_segment_ids_kv: Optional[Array] = None,
+      image_span_ids: Optional[Array] = None,
       *,
       qk_product_einsum: Callable[..., Array],
       wv_product_einsum: Callable[..., Array],
@@ -3155,6 +3263,7 @@ class AttentionOp(nnx.Module):
         compressed_mask=compressed_mask,
         segment_positions=segment_positions,
         decoder_segment_ids_kv=decoder_segment_ids_kv,
+        **({} if image_span_ids is None else {"image_span_ids": image_span_ids}),
     )
 
     if self.config.moba:
@@ -3374,6 +3483,7 @@ class AttentionOp(nnx.Module):
       decoder_segment_ids_kv: Optional[Array] = None,
       pad_kv_total: int = 0,
       compress_ratio: int = 0,
+      image_span_ids: Optional[Array] = None,
   ):
     if cached_values is None:
       prefill_kv_cache, ar_kv_cache = None, None
@@ -3423,6 +3533,7 @@ class AttentionOp(nnx.Module):
         decoder_segment_ids_kv=decoder_segment_ids_kv,
         pad_kv_total=pad_kv_total,
         compress_ratio=compress_ratio,
+        **({} if image_span_ids is None else {"image_span_ids": image_span_ids}),
     )
 
     if ar_kv_cache is None:
@@ -3430,6 +3541,8 @@ class AttentionOp(nnx.Module):
         return prefill_unnormalized_output / prefill_exponentials_sum
       return prefill_unnormalized_output
 
+    if image_span_ids is not None:
+      raise NotImplementedError("Bidirectional image-span attention does not support autoregressive KV caches.")
     key_ar, value_ar, decoder_segment_ids_ar, lengths = ar_kv_cache
 
     if compressed_kv is not None:

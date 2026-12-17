@@ -52,6 +52,7 @@ import jax.numpy as jnp
 import numpy as np
 from numpy.lib import format as np_format
 
+from maxtext.kernels.attention import image_span_attention
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline.olmo_grain_data_processing import _detect_resumed_step
 from maxtext.utils import max_logging
@@ -2369,9 +2370,50 @@ def _make_mm_loader_for_host(
   return _MultiRankHostLoader([build_live(rank) for rank in host_ranks])
 
 
+class _ImageSpanLengthGuard:
+  """Refuses a batch whose longest image span exceeds ``olmo_image_span_max_len``.
+
+  ``olmo_bidirectional_image_attention`` under Splash reaches the later tokens of a span only within that band,
+  so a longer span would silently lose part of its bidirectional attention. Everything else is forwarded to the
+  wrapped host loader.
+  """
+
+  def __init__(self, loader, image_token_ids, max_span_len: int):
+    self._loader = loader
+    self._it = None
+    self._ids = tuple(int(i) for i in image_token_ids)
+    self._max = int(max_span_len)
+
+  def __getattr__(self, name):
+    return getattr(self._loader, name)
+
+  def __iter__(self):
+    self._it = iter(self._loader)
+    return self
+
+  def __next__(self) -> dict[str, np.ndarray]:
+    if self._it is None:
+      self._it = iter(self._loader)
+    batch = next(self._it)
+    longest = image_span_attention.max_image_span_len(batch["inputs"], batch.get("inputs_segmentation"), self._ids)
+    if longest > self._max:
+      raise ValueError(
+          f"An image span of {longest} tokens exceeds olmo_image_span_max_len={self._max}: raise it (the second "
+          "Splash pass of olmo_bidirectional_image_attention covers only that many tokens)."
+      )
+    return batch
+
+
+def _maybe_guard_image_spans(loader, config):
+  if not getattr(config, "olmo_bidirectional_image_attention", False) or config.attention != "flash":
+    return loader
+  return _ImageSpanLengthGuard(loader, config.olmo_image_token_ids, config.olmo_image_span_max_len)
+
+
 def make_olmo_mm_train_iterator(config, global_mesh, process_indices):
   """Train iterator for ``dataset_type=olmo_mm``."""
   loader = _make_mm_loader_for_host(config, process_indices=process_indices, is_eval=False, global_mesh=global_mesh)
+  loader = _maybe_guard_image_spans(loader, config)
   return multihost_dataloading.MultiHostDataLoadIterator(
       loader,
       global_mesh,
@@ -2383,6 +2425,7 @@ def make_olmo_mm_train_iterator(config, global_mesh, process_indices):
 def make_olmo_mm_eval_iterator(config, global_mesh, process_indices):
   """Eval iterator for ``dataset_type=olmo_mm``."""
   loader = _make_mm_loader_for_host(config, process_indices=process_indices, is_eval=True, global_mesh=global_mesh)
+  loader = _maybe_guard_image_spans(loader, config)
   return multihost_dataloading.MultiHostDataLoadIterator(
       loader,
       global_mesh,

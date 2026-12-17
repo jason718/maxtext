@@ -51,6 +51,7 @@ from maxtext.common.common_types import (
     MODEL_MODE_PREFILL,
     AttentionType,
 )
+from maxtext.kernels.attention import image_span_attention
 from maxtext.layers.attention_op import AttentionOp, _resolve_attention_type
 from maxtext.layers.embeddings import (
     LLaMARotaryEmbedding,
@@ -1125,6 +1126,7 @@ class Attention(nnx.Module):
       attention_metadata: Optional[dict[str, Any]] = None,
       shared_key: Array | None = None,
       shared_value: Array | None = None,
+      image_span_ids: Array | None = None,
   ):
     """Applies Attention on the input data.
 
@@ -1153,6 +1155,8 @@ class Attention(nnx.Module):
       bidirectional_mask: A mask for bidirectional attention, used in multimodal models.
       kv_cache: Optional KV cache input, used when invoking from vLLM.
       attention_metadata: Optional mapping to store attention metadata, used when invoking from vLLM.
+      image_span_ids: Optional `[batch, length]` image span ids (``0`` for text); when given, image tokens
+        also attend to the later tokens of their own span (OLMo 3.5 bidirectional image attention).
 
     Returns:
       output of shape `[batch, length, q_features]`.
@@ -1257,6 +1261,9 @@ class Attention(nnx.Module):
         )
         doc_start = jax.lax.cummax(jnp.where(is_doc_start, tok_idx, 0), axis=1)
         span_positions = jax.lax.stop_gradient(jnp.where(decoder_segment_ids != 0, tok_idx - doc_start, 0))
+      if image_span_ids is not None:
+        # A bidirectional image token sees its whole span: count the keys of the span's last token.
+        span_positions = span_positions + image_span_attention.image_span_tail(image_span_ids)
       span = jnp.log(span_positions.astype(jnp.float32) + 1.0)[:, :, jnp.newaxis, jnp.newaxis]
       gain = jnp.asarray(self.ssmax_scale.get_value(), jnp.float32)[jnp.newaxis, jnp.newaxis, :, jnp.newaxis]
       query = (query.astype(jnp.float32) * span * gain).astype(self.dtype)
@@ -1303,6 +1310,7 @@ class Attention(nnx.Module):
           previous_chunk,
           bidirectional_mask,
           self.sinks,
+          **({} if image_span_ids is None else {"image_span_ids": image_span_ids}),
       )
     out = jax.ad_checkpoint.checkpoint_name(out, "attention_out")
     if model_mode == MODEL_MODE_PREFILL:

@@ -4349,6 +4349,31 @@ class VisionTower(BaseModel):
       100280,
       description="Token ID of <im_patch> where OLMo 3.5 connector features are added (+=) after embedding_norm.",
   )
+  olmo_bidirectional_image_attention: bool = Field(
+      False,
+      description=(
+          "OLMo 3.5 (decoder_block=olmoe3): in the full-attention layers, image tokens also attend to the later "
+          "tokens of their own image span (one span per contiguous run of olmo_image_token_ids inside one packed "
+          "document); text stays causal and KDA layers are unchanged. Scalable softmax then counts a span's keys "
+          "for its tokens. OLMo-core MultimodalConfig.bidirectional_image_attention (PR #987). attention=flash "
+          "runs two Splash passes merged by log-sum-exp (TPU); attention=dot_product uses a dense mask."
+      ),
+  )
+  olmo_image_token_ids: list[int] = Field(
+      [100278, 100279, 100280, 100281, 100282],
+      description=(
+          "Image-token ids for olmo_bidirectional_image_attention: <im_start>, <im_end>, <im_patch>, <im_col>, "
+          "<low_res_im_start> of the OLMo 3.5 tokenizer (OLMo-core olmo35_layout; <|image|> is not one)."
+      ),
+  )
+  olmo_image_span_max_len: int = Field(
+      4096,
+      description=(
+          "Longest image span olmo_bidirectional_image_attention handles under attention=flash: the band of the "
+          "second Splash pass (its cost grows with it). The input pipeline refuses a batch with a longer span. "
+          "A max_crops=8 image is ~1.4K tokens."
+      ),
+  )
   olmo_connector_mlp_hidden_size: int = Field(
       9728,
       description="SwiGLU hidden width of OLMo35VisionConnector (9,728 in OLMo-core #916).",
@@ -5577,6 +5602,26 @@ class MaxTextConfig(
     if problems:
       raise ValueError("skip_guard needs " + "; ".join(problems))
 
+  def validate_olmo_bidirectional_image_attention(self):
+    """olmo_bidirectional_image_attention is built for olmoe3 training with Splash (TPU) or dot-product attention."""
+    if not self.olmo_bidirectional_image_attention:
+      return
+    problems = []
+    if self.decoder_block.value != "olmoe3":
+      problems.append(f"decoder_block=olmoe3 (got {self.decoder_block.value})")
+    if self.attention not in ("flash", "dot_product"):
+      problems.append(f"attention=flash or dot_product (got {self.attention})")
+    if self.attention == "flash" and (self.use_tokamax_splash or self.use_jax_splash):
+      problems.append("the default Splash kernel (use_tokamax_splash=false, use_jax_splash=false)")
+    if self.olmoe3_segments_for_emo_only:
+      problems.append("olmoe3_segments_for_emo_only=false (the attention needs the document ids)")
+    if not self.olmo_image_token_ids:
+      problems.append("non-empty olmo_image_token_ids")
+    if self.olmo_image_span_max_len < 2:
+      problems.append("olmo_image_span_max_len >= 2")
+    if problems:
+      raise ValueError("olmo_bidirectional_image_attention needs " + "; ".join(problems))
+
   def validate_olmo_vit_balance_crops(self):
     """olmo_vit_balance_crops is validated on TPU only with a data axis of 1 (relayout over FSDP x context).
 
@@ -6678,6 +6723,7 @@ class MaxTextConfig(
     self.validate_moe_quantize_combine_bwd_method()
     self.validate_mllog()
     self.validate_olmo_vit_balance_crops()
+    self.validate_olmo_bidirectional_image_attention()
     self.validate_skip_guard()
     self.validate_splash_diag_skip()
     self.validate_retry_dropless_first_steps_and_first_phase_buffer()

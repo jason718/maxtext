@@ -41,6 +41,7 @@ from maxtext.common.common_types import (
     get_weight_dtype,
 )
 from maxtext.configs.types import check_forced_routing_support
+from maxtext.kernels.attention import image_span_attention
 from maxtext.layers import linears, mhc, moe, normalizations, quantizations
 from maxtext.layers import fsdp_prefetch, nnx_scan
 from maxtext.layers.attentions import Attention
@@ -2051,6 +2052,15 @@ class NNXDecoder(nnx.Module):
     if cfg.decoder_block in {DecoderBlockType.GEMMA3, DecoderBlockType.GEMMA4}:
       layer_kwargs["bidirectional_mask"] = bidirectional_mask
 
+    image_span_ids = None
+    if cfg.decoder_block == DecoderBlockType.OLMOE3 and cfg.olmo_bidirectional_image_attention:
+      if decoder_input_tokens is None:
+        raise ValueError("olmo_bidirectional_image_attention needs decoder_input_tokens to find the image spans.")
+      image_span_ids = image_span_attention.image_span_ids_from_tokens(
+          decoder_input_tokens, decoder_segment_ids, cfg.olmo_image_token_ids
+      )
+      layer_kwargs["image_span_ids"] = image_span_ids
+
     if attention_metadata is not None:
       layer_kwargs["attention_metadata"] = attention_metadata
 
@@ -2265,6 +2275,7 @@ class NNXDecoder(nnx.Module):
               model_mode,
               slot,
               previous_chunk,
+              image_span_ids=image_span_ids,
           )
         elif self.is_deepseek4:
           y = self._apply_deepseek4_scanned_blocks(
@@ -2617,10 +2628,13 @@ class NNXDecoder(nnx.Module):
       model_mode,
       slot=None,
       previous_chunk=None,
+      image_span_ids=None,
   ):
     """Applies OLMoE3 scanned blocks: the unrolled first cycle, then the scanned remainder."""
     cfg = self.config
     layer_call_kwargs = {"previous_chunk": previous_chunk, "slot": slot}
+    if image_span_ids is not None:
+      layer_call_kwargs["image_span_ids"] = image_span_ids
 
     y, _ = self.layers_0(
         y,

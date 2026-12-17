@@ -1649,6 +1649,7 @@ class OLMoE3Attention(nnx.Module):
       model_mode,
       kv_cache=None,
       attention_metadata=None,
+      image_span_ids=None,
   ):
     return self.attention(
         inputs_q=inputs,
@@ -1659,6 +1660,7 @@ class OLMoE3Attention(nnx.Module):
         model_mode=model_mode,
         kv_cache=kv_cache,
         attention_metadata=attention_metadata,
+        **({} if image_span_ids is None else {"image_span_ids": image_span_ids}),
     )
 
 
@@ -2195,7 +2197,9 @@ class OLMoE3DecoderLayer(nnx.Module):
       slot: None | int = None,
       kv_cache: None | dict[str, Any] = None,
       attention_metadata: None | dict[str, Any] = None,
+      image_span_ids: None | jnp.ndarray = None,
   ):
+    """``image_span_ids`` (``olmo_bidirectional_image_attention``) reaches the full-attention mixer only."""
     del previous_chunk, slot
     if isinstance(inputs, tuple):
       inputs = inputs[0]
@@ -2217,6 +2221,7 @@ class OLMoE3DecoderLayer(nnx.Module):
           model_mode,
           kv_cache=kv_cache,
           attention_metadata=attention_metadata,
+          **({} if image_span_ids is None else {"image_span_ids": image_span_ids}),
       )
     else:
       mixer_out = self.mixer(normed, mixer_segment_ids)
@@ -2410,7 +2415,10 @@ class OLMoE3ScannableBlock(nnx.Module):
       model_mode: str,
       previous_chunk=None,
       slot: None | int = None,
+      image_span_ids: None | jnp.ndarray = None,
   ):
+    layer_kwargs = {} if image_span_ids is None else {"image_span_ids": image_span_ids}
+
     @jax.custom_vjp
     def _olmoe3_scan_bwd_layer_fence(state_in, x_in):
       return state_in, x_in
@@ -2435,7 +2443,7 @@ class OLMoE3ScannableBlock(nnx.Module):
       layer = getattr(self, f"layer_{i}")
       args = (decoder_segment_ids, decoder_positions, deterministic, model_mode, previous_chunk, slot)
       if not self.remat_layers:
-        x, _ = layer(x, *args)
+        x, _ = layer(x, *args, **layer_kwargs)
         continue
       graphdef, state = nnx.split(layer)
 
@@ -2443,7 +2451,7 @@ class OLMoE3ScannableBlock(nnx.Module):
         if use_bwd_fence:
           state_in, x_in = _olmoe3_scan_bwd_layer_fence(state_in, x_in)
         merged = nnx.merge(graphdef, state_in)
-        out, _ = merged(x_in, *args)
+        out, _ = merged(x_in, *args, **layer_kwargs)
         return out, nnx.state(merged)
 
       # The layers are unrolled here, so CSE must be blocked or XLA merges the

@@ -1692,6 +1692,9 @@ olmo_vit_chunk_remat: true # jax.checkpoint the ViT / connector chunk-scan bodie
 olmo_connector_gather_once: false # gather the connector's pooled features once (reduce-scatter grad) instead of per chunk
 olmo_connector_skip_empty_chunks: false # with olmo_connector_gather_once: skip chunks with no valid pooled patch
 olmo_image_patch_token_id: 100280
+olmo_bidirectional_image_attention: false  # olmoe3 full-attention layers: image tokens attend within their image span
+olmo_image_token_ids: [100278, 100279, 100280, 100281, 100282]  # <im_start> <im_end> <im_patch> <im_col> <low_res_im_start>
+olmo_image_span_max_len: 4096  # band of the second Splash pass; longer spans are refused by the input pipeline
 olmo_connector_mlp_hidden_size: 9728
 olmo_connector_pool_size: 4
 olmo_max_crops_per_seq: 64
