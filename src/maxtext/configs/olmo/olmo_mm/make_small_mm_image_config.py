@@ -10,9 +10,9 @@ Usage: python make_small_mm_image_config.py --dose 1.55e9 --rows 16 --text-rows 
          --text-supervised 7575051137 --seed 34521 --out olmo35_small_mmsft_images_s2v1_1p55b.json
 Needs OLMo-core #942 importable (``olmo_core.data.multimodal.mixtures.olmo35_sft_mm_v1``).
 
-``--mixture v4`` (OLMo-core ``jasonr/olmo35-mmsft-v4``, ``olmo35_sft_mm_v4``) builds every source from
-``olmo35_sft_mm_v4.build_source_config`` instead of the Tiny config's v1 sources (the v1 sources v4 keeps serialize
-identically), with the same loss-mass rule (``expected_examples`` x ``MEAN_LOSS_WEIGHTS``). ``--data-root`` points the
+``--mixture v4`` (OLMo-core ``jasonr/olmo35-mmsft-v4``, ``olmo35_sft_mm_v4``) takes every source and its loss mass
+from ``olmo35_sft_mm_v4.image_source_plan`` (``build_source_config``; ``expected_examples`` x ``MEAN_LOSS_WEIGHTS``)
+instead of the Tiny config's v1 sources, the same definition the GPU recipe's ``image_data="stage2_v4"`` trains. ``--data-root`` points the
 sources that have a copy in the v4 data tree at it (``olmo35_sft_mm_v4.data_root_overrides``).
 ``--allow-placeholder-means`` stands in the median v1 measurement for v4 sources not measured yet; the output then
 says PLACEHOLDER and must not be launched. ``--tokenizer-revision`` replaces the Tiny config's revision (C18 used
@@ -71,23 +71,24 @@ def main():
     from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v1 as v1  # pylint: disable=import-outside-toplevel
     from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v4 as v4  # pylint: disable=import-outside-toplevel
 
-    names = list(v4.SOURCES)
+    # The v4 mixture is OLMo-core's olmo35_sft_mm_v4.image_source_plan, the definition the GPU recipe
+    # (image_data="stage2_v4") trains too, so both SFT paths get the same sources, prompts and masses.
     mean_tokens, mean_loss = dict(v4.MEAN_TOKENS), dict(v4.MEAN_LOSS_WEIGHTS)
-    placeholders = [n for n in names if n not in mean_tokens or n not in mean_loss]
+    placeholders = [n for n in v4.SOURCES if n not in mean_tokens or n not in mean_loss]
     if placeholders and not args.allow_placeholder_means:
       raise SystemExit(f"{len(placeholders)} v4 sources have no measured means: {placeholders}")
     for n in placeholders:
       mean_tokens.setdefault(n, statistics.median(v1.MEAN_TOKENS.values()))
       mean_loss.setdefault(n, statistics.median(v1.MEAN_LOSS_WEIGHTS.values()))
-    examples = v4.expected_examples(args.dose, mean_tokens=mean_tokens)
-    mass = {n: examples[n] * mean_loss[n] for n in names}
-    total_mass = sum(mass.values())
-    ds["sources"] = {
-        n: v4.build_source_config(n, max_sequence_length=args.seq, data_root=args.data_root).as_config_dict()
-        for n in names
-    }
-    ds["target_loss_mass"] = {n: mass[n] / total_mass for n in names}
-    ds["mean_loss_weight"] = {n: mean_loss[n] for n in names}
+    plan = v4.image_source_plan(
+        args.dose, max_sequence_length=args.seq, data_root=args.data_root,
+        mean_tokens=mean_tokens, mean_loss_weights=mean_loss,
+    )
+    examples = {n: p.examples for n, p in plan.items()}
+    total_mass = sum(p.loss_mass for p in plan.values())
+    ds["sources"] = {n: p.config.as_config_dict() for n, p in plan.items()}
+    ds["target_loss_mass"] = {n: p.loss_mass / total_mass for n, p in plan.items()}
+    ds["mean_loss_weight"] = {n: p.mean_loss_weight for n, p in plan.items()}
   dl = raw["data_loader"]
   dl["global_batch_size"] = args.rows * args.seq
   dl["seed"] = args.seed
