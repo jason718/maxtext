@@ -14,17 +14,25 @@
 
 """olmo_mm OLMO_MM_TEXT_NPZ_DIR: prepacked text rows in file order, image rows in scheduled slots.
 
+Also the two options of a second data order: OLMO_MM_TEXT_ROW_PERM_SEED (the same text rows in a seeded order) and
+OLMO_MM_IMAGE_SEED (the image mixture's loader seed).
+
 Set PREPACKED_REAL_DIR to a local directory of real step#####.npz files to also check them against the text
 team's prepacked reader (``prepacked.convert_rows`` of their SFT port, copied below).
 """
 
+import hashlib
 import io
 import json
 import os
 import tempfile
+import types
 import unittest
+from unittest import mock
 
+import jax
 import numpy as np
+from jax.sharding import Mesh
 
 from maxtext.input_pipeline import olmo_mm_data_processing as mm
 
@@ -42,6 +50,10 @@ CONVERT = dict(
     use_loss_weights=True,
     include_router_token_mask=True,
 )
+
+
+# sha256[:16] of text_row_permutation(34522, 129216): the text order of the v8 seed pair's second run.
+PERM_34522_129216_SHA256 = "7afed75aec5006bb"
 
 
 def reference_convert_rows(z, rows_total, seq_len):
@@ -174,12 +186,13 @@ class PrepackedMixedTest(unittest.TestCase):
         ours = {k: v[0] for k, v in mm.olmo_core_batch_to_maxtext_batch(b, **CONVERT).items()}
         assert_same_training_signal(self, ours, {k: v[r] for k, v in ref.items()}, used)
 
-  def _loader(self, image_rows, steps, local_rows, next_step=1):
+  def _loader(self, image_rows, steps, local_rows, next_step=1, **kwargs):
     text = mm.PrepackedTextRows(self.tmp.name)
     return mm._PrepackedMixedHostLoader(  # pylint: disable=protected-access
         local_rows=local_rows, cutoff=self.rows, text=text,
         schedule=mm.ImageSlotSchedule(self.rows, steps, image_rows),
-        image_loader_for_rank=FakeImageLoader, next_step=next_step, convert_kwargs=CONVERT, host=0, hash_steps=-1)
+        image_loader_for_rank=FakeImageLoader, next_step=next_step, convert_kwargs=CONVERT, host=0, hash_steps=-1,
+        **kwargs)
 
   def test_text_only_arm_is_the_file_stream(self):
     local_rows = [2, 0, 9, 3]  # row 9 is not trained
@@ -250,6 +263,159 @@ class PrepackedMixedTest(unittest.TestCase):
         b = next(resumed)
         for key in b:
           np.testing.assert_array_equal(b[key], batches[k][key])
+
+  def test_text_row_permutation_is_seeded_and_frozen(self):
+    # RandomState's stream is frozen across numpy versions: these values must never change, or a resumed run would
+    # train a different order than the one it started with.
+    self.assertEqual(mm.text_row_permutation(1, 10).tolist(), [2, 9, 6, 4, 0, 3, 1, 7, 8, 5])
+    run = mm.text_row_permutation(34522, 129216)  # the seed and row count of the v8 seed pair's second run
+    self.assertEqual(run.dtype, np.int64)
+    np.testing.assert_array_equal(np.sort(run), np.arange(129216))
+    self.assertEqual(hashlib.sha256(run.tobytes()).hexdigest()[:16], PERM_34522_129216_SHA256)
+    np.testing.assert_array_equal(run, mm.text_row_permutation(34522, 129216))
+    self.assertFalse(np.array_equal(run, mm.text_row_permutation(34521, 129216)))
+    for bad in (-1, 2**32):
+      with self.assertRaises(ValueError):
+        mm.text_row_permutation(bad, 10)
+
+  def test_text_order_option_trains_the_same_rows_in_the_seeded_order(self):
+    steps, n_img, local_rows = 30, 24, [0, 1, 2, 3]  # 120 slots: 96 text rows (files 1..24), 24 image rows
+    perm = mm.text_row_permutation(7, 96)
+    self.assertNotEqual(perm.tolist(), list(range(96)))
+    plain = self._loader(n_img, steps, local_rows)
+    base = [next(plain) for _ in range(steps)]
+    shuffled = self._loader(n_img, steps, local_rows, text_perm=perm)
+    batches = [next(shuffled) for _ in range(steps)]
+    with self.assertRaises(StopIteration):
+      next(shuffled)
+    seen_text = []
+    for b0, b1 in zip(base, batches):
+      for i in range(4):
+        tok0, tok1 = int(b0["inputs"][i, 0]), int(b1["inputs"][i, 0])
+        self.assertEqual(tok0 >= 900_000, tok1 >= 900_000)  # the image slots do not move
+        if tok1 >= 900_000:
+          for key in b1:
+            np.testing.assert_array_equal(b1[key][i], b0[key][i])  # and hold the same image rows
+        else:
+          seen_text.append(tok1)
+    self.assertEqual(seen_text, [10_000 * (p // 4 + 1) + p % 4 for p in perm.tolist()])  # text slot t reads perm[t]
+    self.assertEqual(sorted(seen_text), [10_000 * (t // 4 + 1) + t % 4 for t in range(96)])  # the same rows, once each
+    # The identity order is the plain run, field for field.
+    identity = self._loader(n_img, steps, local_rows, text_perm=np.arange(96))
+    for k in range(steps):
+      b = next(identity)
+      for key in b:
+        np.testing.assert_array_equal(b[key], base[k][key])
+    # Resume at step 11: the same batches as the uninterrupted run.
+    resumed = self._loader(n_img, steps, local_rows, next_step=11, text_perm=perm)
+    for k in range(10, steps):
+      b = next(resumed)
+      for key in b:
+        np.testing.assert_array_equal(b[key], batches[k][key])
+    # Two hosts that each build the order from the seed train the rows of the one-host batch (row 9 is not trained).
+    host_a = self._loader(n_img, steps, [3, 1], text_perm=mm.text_row_permutation(7, 96))
+    host_b = self._loader(n_img, steps, [0, 9, 2], text_perm=mm.text_row_permutation(7, 96))
+    for k in range(steps):
+      a, b = next(host_a), next(host_b)
+      for key in a:
+        np.testing.assert_array_equal(a[key], batches[k][key][[3, 1]])
+        np.testing.assert_array_equal(b[key][[0, 2]], batches[k][key][[0, 2]])
+      self.assertFalse(b["inputs"][1].any())
+
+  def test_text_order_option_rejects_a_wrong_order(self):
+    for bad in (np.arange(95), np.zeros(96, np.int64), np.arange(1, 97)):
+      with self.assertRaises(ValueError):
+        self._loader(24, 30, [0, 1, 2, 3], text_perm=bad)
+
+  def test_row_log_line_is_unchanged_when_the_option_is_off(self):
+    perm = mm.text_row_permutation(7, 120)
+    p0, p1 = int(perm[0]), int(perm[1])
+    with mock.patch.object(mm.max_logging, "log") as log:
+      next(self._loader(0, 30, [0, 1]))
+      next(self._loader(0, 30, [0, 1], text_perm=perm))
+    lines = [c.args[0] for c in log.call_args_list if c.args[0].startswith("SMALLMM-ROWS")]
+    self.assertEqual(len(lines), 2)
+    self.assertTrue(
+        lines[0].startswith("SMALLMM-ROWS step=1 host=0 0:text:0=step00001.npz#0 1:text:1=step00001.npz#1 hash="))
+    self.assertTrue(lines[1].startswith(
+        f"SMALLMM-ROWS step=1 host=0 0:text:0->{p0}=step{p0 // 4 + 1:05d}.npz#{p0 % 4} "
+        f"1:text:1->{p1}=step{p1 // 4 + 1:05d}.npz#{p1 % 4} hash="))
+
+  def _factory(self, env, image_rows=0, config_path=""):
+    """``_make_prepacked_mixed_loader`` on a one-device mesh, with the image side stubbed out."""
+    config = types.SimpleNamespace(
+        steps=30, global_batch_size_to_train_on=self.rows, max_target_length=L, dtype_mm=np.float32,
+        olmo_mm_config_path=config_path, olmo_mm_num_workers=0)
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("data", "fsdp"))
+    full_env = {"OLMO_MM_TEXT_NPZ_DIR": self.tmp.name, "OLMO_MM_IMAGE_ROWS": str(image_rows)}
+    full_env.update(env)
+    drop = ("OLMO_MM_TEXT_ROW_PERM_SEED", "OLMO_MM_IMAGE_SEED", "OLMO_MM_SCHEDULE_STEPS", "OLMO_MM_TEXT_ROWS",
+            "OLMO_MM_RESUME_STEP_OFFSET", "OLMO_MM_ROW_HASH_STEPS")
+    clean = {k: v for k, v in os.environ.items() if k not in drop}
+    clean.update(full_env)
+    live = mock.Mock(side_effect=lambda **kw: FakeImageLoader(kw["shard_index"], kw["initial_batch_step"]))
+    with mock.patch.dict(os.environ, clean, clear=True), \
+         mock.patch.object(mm, "_LiveMixtureHostLoader", live), \
+         mock.patch.object(mm, "build_olmo_core_mixture_dataset", mock.Mock(return_value=object())), \
+         mock.patch.object(mm.max_logging, "log") as log:
+      loader = mm._make_prepacked_mixed_loader(  # pylint: disable=protected-access
+          config, global_mesh=mesh, global_load=self.rows, resumed_step=0, caps=(2, 3, 4, 5, 4))
+      first = next(loader)
+    return loader, first, live, [c.args[0] for c in log.call_args_list]
+
+  def test_factory_reads_the_text_order_seed(self):
+    off, first_off, _, lines_off = self._factory({})
+    self.assertIsNone(off._text_perm)  # pylint: disable=protected-access
+    self.assertFalse([l for l in lines_off if l.startswith(("SMALLMM-TEXT-PERM", "SMALLMM-IMAGE-SEED"))])
+    self.assertEqual([int(first_off["inputs"][i, 0]) for i in range(4)], [10_000 + r for r in range(4)])
+    blank, first_blank, _, _ = self._factory({"OLMO_MM_TEXT_ROW_PERM_SEED": " "})
+    self.assertIsNone(blank._text_perm)  # pylint: disable=protected-access
+    np.testing.assert_array_equal(first_blank["inputs"], first_off["inputs"])
+    on, first_on, _, lines_on = self._factory({"OLMO_MM_TEXT_ROW_PERM_SEED": "7"})
+    perm = mm.text_row_permutation(7, 120)  # 30 steps x 4 rows, no image rows
+    np.testing.assert_array_equal(on._text_perm, perm)  # pylint: disable=protected-access
+    self.assertEqual([int(first_on["inputs"][i, 0]) for i in range(4)],
+                     [10_000 * (int(p) // 4 + 1) + int(p) % 4 for p in perm[:4]])
+    tag = [l for l in lines_on if l.startswith("SMALLMM-TEXT-PERM")]
+    self.assertEqual(len(tag), 1)
+    self.assertIn(f"seed=7 rows=120 sha256={hashlib.sha256(perm.tobytes()).hexdigest()[:16]} ", tag[0])
+    # The order covers the scheduled run's text rows, not the rows of a shortened gate.
+    gate, _, _, _ = self._factory({"OLMO_MM_TEXT_ROW_PERM_SEED": "7", "OLMO_MM_IMAGE_ROWS": "24"},
+                                  config_path=self._image_config(34521))
+    np.testing.assert_array_equal(gate._text_perm, mm.text_row_permutation(7, 96))  # pylint: disable=protected-access
+
+  def _image_config(self, seed):
+    path = os.path.join(self.tmp.name, "images.json")
+    with open(path, "w", encoding="utf-8") as fh:
+      json.dump({"dataset": {"sources": {"a": {"_CLASS_": "x.ImageSource"}}}, "data_loader": {"seed": seed}}, fh)
+    return path
+
+  def test_factory_reads_the_image_seed(self):
+    cfg = self._image_config(34521)
+    _, first_off, live_off, lines_off = self._factory({"OLMO_MM_IMAGE_ROWS": "24"}, config_path=cfg)
+    self.assertTrue(live_off.call_args_list)
+    self.assertTrue(all(c.kwargs["seed_offset"] == 0 for c in live_off.call_args_list))  # the config's own seed
+    self.assertFalse([l for l in lines_off if l.startswith("SMALLMM-IMAGE-SEED")])
+    _, first_on, live_on, lines_on = self._factory(
+        {"OLMO_MM_IMAGE_ROWS": "24", "OLMO_MM_IMAGE_SEED": "34522"}, config_path=cfg)
+    offsets = {c.kwargs["seed_offset"] for c in live_on.call_args_list}
+    self.assertEqual(len(live_on.call_args_list), 4)  # one loader per trained row
+    self.assertEqual(len(offsets), 1)
+    # build_olmo_core_mixture_loader sets data_loader.seed = seed ^ seed_offset.
+    self.assertEqual(34521 ^ offsets.pop(), 34522)
+    self.assertEqual(len([l for l in lines_on if l.startswith("SMALLMM-IMAGE-SEED seed=34522 config_seed=34521 ")]), 1)
+    np.testing.assert_array_equal(first_on["inputs"], first_off["inputs"])  # the stub's rows do not depend on the seed
+    _, _, live_same, _ = self._factory({"OLMO_MM_IMAGE_ROWS": "24", "OLMO_MM_IMAGE_SEED": "34521"}, config_path=cfg)
+    self.assertTrue(all(c.kwargs["seed_offset"] == 0 for c in live_same.call_args_list))
+    with self.assertRaises(ValueError):
+      self._factory({"OLMO_MM_IMAGE_SEED": "34522"})  # no image rows: nothing would read the seed
+
+  def test_loader_applies_the_seed_offset_by_xor(self):
+    """``OLMO_MM_IMAGE_SEED`` relies on this line of ``build_olmo_core_mixture_loader``."""
+    import inspect  # pylint: disable=import-outside-toplevel
+
+    self.assertIn('dl_dict["seed"] = int(dl_dict.get("seed", 0)) ^ int(seed_offset)',
+                  inspect.getsource(mm.build_olmo_core_mixture_loader))
 
   @unittest.skipUnless(os.environ.get("PREPACKED_REAL_DIR"), "set PREPACKED_REAL_DIR")
   def test_real_files_match_text_team_reader(self):

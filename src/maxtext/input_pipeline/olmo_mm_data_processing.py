@@ -1873,6 +1873,10 @@ class _TrainedRowsHostLoader:
 # ``ImageSlotSchedule`` decides which trained slots hold an image sequence; every other slot takes the next text row.
 # With ``OLMO_MM_IMAGE_ROWS=0`` the run trains exactly the text stream's steps (step k = file k), so the text-only arm
 # and the image arm see the same text rows in the same order and differ only in the image slots.
+#
+# A second data order of the same recipe (a seed pair): ``OLMO_MM_TEXT_ROW_PERM_SEED=s`` trains the same text rows in
+# a seeded order (text slot ``t`` reads row ``text_row_permutation(s, text rows)[t]``), and ``OLMO_MM_IMAGE_SEED=s``
+# replaces the image mixture's ``data_loader.seed``. Both are off when unset, and the run is then unchanged.
 # --------------------------------------------------------------------------------------------------------------------
 
 
@@ -1956,6 +1960,18 @@ class PrepackedTextRows:
     step, r = divmod(int(t), self.rows_per_file)
     f = self.file(step + 1)
     return f["input_ids"][r], f["label_mask"][r], f["doc_lens"][r], f["path"], r
+
+
+def text_row_permutation(seed: int, n_rows: int) -> np.ndarray:
+  """The seeded order of ``n_rows`` text rows: text slot ``t`` reads row ``perm[t]`` (``OLMO_MM_TEXT_ROW_PERM_SEED``).
+
+  ``RandomState`` and not ``default_rng``: its stream is frozen across numpy versions, so every host, a resumed run
+  and a rebuilt image all get the same order from the same seed.
+  """
+  seed, n_rows = int(seed), int(n_rows)
+  if not 0 <= seed < 2**32:
+    raise ValueError(f"OLMO_MM_TEXT_ROW_PERM_SEED={seed} must be in [0, 2**32)")
+  return np.random.RandomState(seed).permutation(n_rows).astype(np.int64)
 
 
 REPLAY_EOS_ID, REPLAY_IM_START_ID = 100257, 100264  # <|endoftext|>, <|im_start|> (dolma2 / Olmo 3.5 tokenizer)
@@ -2055,11 +2071,18 @@ class _PrepackedMixedHostLoader:
       host: int,
       hash_steps: int,
       replay_eos_mask: bool = False,
+      text_perm: Optional[np.ndarray] = None,  # text slot t reads text row text_perm[t]; None: file order
   ):
     self._local_rows = list(local_rows)
     self._cutoff = int(cutoff)
     self._text = text
     self._schedule = schedule
+    self._text_perm = None
+    if text_perm is not None:
+      perm = np.asarray(text_perm, dtype=np.int64)
+      if perm.shape != (schedule.text_rows,) or not np.array_equal(np.sort(perm), np.arange(schedule.text_rows)):
+        raise ValueError(f"OLMO_MM_TEXT_ROW_PERM_SEED: not a permutation of the run's {schedule.text_rows} text rows")
+      self._text_perm = perm
     self._step = int(next_step)
     self._convert_kwargs = dict(convert_kwargs)
     self._host = int(host)
@@ -2091,12 +2114,14 @@ class _PrepackedMixedHostLoader:
     return self
 
   def _text_row(self, t: int) -> Tuple[dict, str]:
-    ids, mask, doc_lens, path, r = self._text.row(t)
+    src = int(t) if self._text_perm is None else int(self._text_perm[t])
+    ids, mask, doc_lens, path, r = self._text.row(src)
     if self._replay_eos_mask:  # text rows only: image rows never reach this method
       mask, _ = replay_eos_label_mask(ids, mask, doc_lens)
     batch = prepacked_row_to_olmo_core_batch(ids, mask, doc_lens)
     out = olmo_core_batch_to_maxtext_batch(batch, **self._convert_kwargs)
-    return out, f"text:{t}={os.path.basename(path)}#{r}"
+    tag = f"text:{t}" if self._text_perm is None else f"text:{t}->{src}"
+    return out, f"{tag}={os.path.basename(path)}#{r}"
 
   def __next__(self) -> dict[str, np.ndarray]:
     step = self._step
@@ -2168,6 +2193,19 @@ def _make_prepacked_mixed_loader(config, *, global_mesh, global_load: int, resum
   last_file = (schedule.text_rows - 1) // text.rows_per_file + 1
   if text._path(last_file) is None:  # pylint: disable=protected-access
     raise FileNotFoundError(f"OLMO_MM_TEXT_NPZ_DIR: the run needs files up to step{last_file:05d}.npz")
+  text_perm = None
+  perm_seed = (os.environ.get("OLMO_MM_TEXT_ROW_PERM_SEED") or "").strip()
+  if perm_seed:
+    text_perm = text_row_permutation(int(perm_seed), schedule.text_rows)
+    # Every host logs this line: the digests must agree across hosts and across a resume.
+    max_logging.log(
+        f"SMALLMM-TEXT-PERM seed={int(perm_seed)} rows={schedule.text_rows} "
+        f"sha256={hashlib.sha256(text_perm.tobytes()).hexdigest()[:16]} first={text_perm[:8].tolist()} "
+        f"host={jax.process_index()}"
+    )
+  image_seed = (os.environ.get("OLMO_MM_IMAGE_SEED") or "").strip()
+  if image_seed and image_rows <= 0:
+    raise ValueError("OLMO_MM_IMAGE_SEED is set but OLMO_MM_IMAGE_ROWS is 0: the run has no image loader")
   local_rows = host_loaded_global_rows(global_mesh, global_load, config.max_target_length)
   use_loss_weights = bool(getattr(config, "olmo_use_loss_weights", False))
   include_bidir_image_attention = bool(getattr(config, "olmo_bidirectional_image_attention", False))
@@ -2198,6 +2236,14 @@ def _make_prepacked_mixed_loader(config, *, global_mesh, global_load: int, resum
     for name, src in raw["dataset"]["sources"].items():
       if "numpy_dir" in src or "SftNumpyCache" in str(src.get("_CLASS_", "")):
         raise ValueError(f"OLMO_MM_TEXT_NPZ_DIR: the image mixture {cfg_path} has a text source {name!r}")
+    # OLMO_MM_IMAGE_SEED: the loader xors seed_offset into data_loader.seed, so this offset yields exactly that seed.
+    config_seed = int(raw["data_loader"].get("seed", 0))
+    image_seed_offset = (config_seed ^ int(image_seed)) if image_seed else 0
+    if image_seed:
+      max_logging.log(
+          f"SMALLMM-IMAGE-SEED seed={int(image_seed)} config_seed={config_seed} offset={image_seed_offset} "
+          f"host={jax.process_index()}"
+      )
     work_dir = (getattr(config, "olmo_mm_work_dir", "") or "/tmp/olmo_mm_work").strip()
     remap_from = getattr(config, "olmo_path_remap_from", "") or ""
     remap_to = getattr(config, "olmo_path_remap_to", "") or ""
@@ -2229,6 +2275,7 @@ def _make_prepacked_mixed_loader(config, *, global_mesh, global_load: int, resum
           dataset=dataset,
           batch_hash_steps=int(getattr(config, "olmo_mm_batch_hash_steps", 0) or 0),
           include_bidir_image_attention=include_bidir_image_attention,
+          seed_offset=image_seed_offset,
       )
 
   next_step = int(resumed_step) + int(os.environ.get("OLMO_MM_RESUME_STEP_OFFSET", "0") or 0) + 1
@@ -2248,6 +2295,7 @@ def _make_prepacked_mixed_loader(config, *, global_mesh, global_load: int, resum
       host=jax.process_index(),
       hash_steps=int(os.environ.get("OLMO_MM_ROW_HASH_STEPS", "-1")),
       replay_eos_mask=bool(getattr(config, "olmo_mm_text_replay_eos_mask", False)),
+      text_perm=text_perm,
   )
 
 
