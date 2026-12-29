@@ -2197,7 +2197,8 @@ def _make_prepacked_mixed_loader(config, *, global_mesh, global_load: int, resum
   perm_seed = (os.environ.get("OLMO_MM_TEXT_ROW_PERM_SEED") or "").strip()
   if perm_seed:
     text_perm = text_row_permutation(int(perm_seed), schedule.text_rows)
-    # Every host logs this line: the digests must agree across hosts and across a resume.
+    # Every host that builds a loader logs this line (hosts that load no rows get a placeholder iterator and never
+    # reach this function): the digests must agree across those hosts and across a resume.
     max_logging.log(
         f"SMALLMM-TEXT-PERM seed={int(perm_seed)} rows={schedule.text_rows} "
         f"sha256={hashlib.sha256(text_perm.tobytes()).hexdigest()[:16]} first={text_perm[:8].tolist()} "
